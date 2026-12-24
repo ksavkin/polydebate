@@ -11,6 +11,7 @@ AI-powered debate platform that simulates multi-perspective discussions on Polym
 - **User Authentication** - Secure email-based authentication with JWT tokens
 - **Favorites System** - Bookmark and track your favorite markets
 - **Multi-Model Support** - Support for 100+ AI models via OpenRouter API
+- **Local Models** - Run debaters on your own machine with Ollama
 - **Responsive UI** - Modern interface built with Next.js and Tailwind CSS
 
 ## Tech Stack
@@ -66,6 +67,25 @@ GMAIL_USER=your_email@gmail.com
 GMAIL_APP_PASSWORD=your_app_password
 JWT_SECRET_KEY=your_secret_key
 ```
+
+### Local models with Ollama (optional)
+
+```bash
+ollama pull llama3.2:3b
+OLLAMA_CONTEXT_LENGTH=8192 ollama serve
+```
+
+If the Ollama app is already running, quit it first or set the context length in its settings.
+Debates send all previous arguments to the model, so the default context can be too small.
+
+Add this to `backend/.env` and restart the backend:
+
+```bash
+OLLAMA_BASE_URL=http://localhost:11434
+```
+
+Installed models appear in the model list as `ollama/<name>`. They can debate cloud models in
+the same room. Answers are constrained with a JSON schema, so even small models return valid JSON.
 
 ### Run
 

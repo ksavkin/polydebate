@@ -41,6 +41,11 @@ class Config:
     POLYMARKET_API_URL = 'https://gamma-api.polymarket.com'
     OPENROUTER_API_URL = 'https://openrouter.ai/api/v1'
 
+    # Local models through Ollama (off when OLLAMA_BASE_URL is empty)
+    OLLAMA_BASE_URL = os.getenv('OLLAMA_BASE_URL', '')
+    # The first request loads the model into memory, so allow more time than for a cloud API
+    OLLAMA_TIMEOUT_SECONDS = int(os.getenv('OLLAMA_TIMEOUT_SECONDS', 300))
+
     # Cache TTL (in seconds)
     CACHE_MARKETS_TTL = int(os.getenv('CACHE_MARKETS_TTL', 300))  # 5 minutes
     CACHE_MARKET_DETAILS_TTL = int(os.getenv('CACHE_MARKET_DETAILS_TTL', 120))  # 2 minutes
