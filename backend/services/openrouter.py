@@ -10,6 +10,28 @@ from config import config
 
 logger = logging.getLogger(__name__)
 
+# Model IDs with this prefix run on a local Ollama server instead of OpenRouter,
+# e.g. "ollama/llama3.2:3b"
+OLLAMA_PREFIX = "ollama/"
+
+
+def build_debate_schema(outcome_names: List[str]) -> Dict:
+    """JSON schema of a debate answer. Ollama uses it to constrain the output."""
+    return {
+        "type": "object",
+        "properties": {
+            "argument": {"type": "string"},
+            "predictions": {
+                "type": "object",
+                "properties": {name: {"type": "number"} for name in outcome_names},
+                "required": outcome_names,
+                "additionalProperties": False
+            }
+        },
+        "required": ["argument", "predictions"],
+        "additionalProperties": False
+    }
+
 
 class OpenRouterService:
     """Service for interacting with OpenRouter API"""
@@ -17,6 +39,33 @@ class OpenRouterService:
     def __init__(self):
         self.base_url = "https://openrouter.ai/api/v1"
         self.api_key = config.OPENROUTER_API_KEY
+        # Local models are off unless OLLAMA_BASE_URL is set
+        self.ollama_url = config.OLLAMA_BASE_URL.rstrip('/')
+
+    def get_local_models(self) -> List[Dict]:
+        """List the models installed on the local Ollama server (empty if off or down)"""
+        if not self.ollama_url:
+            return []
+
+        try:
+            response = requests.get(f"{self.ollama_url}/api/tags", timeout=3)
+            response.raise_for_status()
+            installed = response.json().get('models') or []
+        except (requests.RequestException, ValueError) as e:
+            logger.warning(f"Ollama is not available at {self.ollama_url}: {e}")
+            return []
+
+        return [{
+            'id': f"{OLLAMA_PREFIX}{model['name']}",
+            'name': f"{model['name']} (local)",
+            'provider': 'Ollama',
+            'description': 'Runs locally with Ollama',
+            'pricing': {'input': 0, 'output': 0, 'total_per_million': 0},
+            'is_free': True,
+            'context_length': 0,
+            'max_output_tokens': 4096,
+            'supported': True
+        } for model in installed]
 
     def get_available_models(self, max_price_per_million: float = 15) -> Dict:
         """
@@ -37,13 +86,22 @@ class OpenRouterService:
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         }
 
-        response = requests.get(
-            f"{self.base_url}/models",
-            headers=headers,
-            timeout=30
-        )
-        response.raise_for_status()
-        data = response.json()
+        local_models = self.get_local_models()
+
+        try:
+            response = requests.get(
+                f"{self.base_url}/models",
+                headers=headers,
+                timeout=30
+            )
+            response.raise_for_status()
+            data = response.json()
+        except requests.RequestException as e:
+            # Local models still work when OpenRouter is unreachable
+            if not local_models:
+                raise
+            logger.warning(f"OpenRouter is not available, using local models only: {e}")
+            data = {}
 
         # Get allowed models from config
         allowed_models = set(config.ALLOWED_MODELS)
@@ -97,6 +155,8 @@ class OpenRouterService:
                 'supported': True
             })
 
+        models.extend(local_models)
+
         free_count = sum(1 for m in models if m['is_free'])
         paid_count = len(models) - free_count
 
@@ -126,7 +186,8 @@ class OpenRouterService:
                 'mistralai': 'Mistral AI',
                 'deepseek': 'DeepSeek',
                 'qwen': 'Alibaba',
-                'cohere': 'Cohere'
+                'cohere': 'Cohere',
+                'ollama': 'Ollama'
             }
             return provider_map.get(provider, provider.title())
         return "Unknown"
@@ -277,15 +338,27 @@ Example of correct format (using actual outcome names):
 
         messages.append({"role": "user", "content": user_prompt})
 
-        # Make API call to OpenRouter
+        # Ollama has an OpenAI-compatible API, so both providers share the code below
+        is_local = model_id.startswith(OLLAMA_PREFIX)
+        if is_local and not self.ollama_url:
+            raise Exception("Local models are disabled: set OLLAMA_BASE_URL to use Ollama")
+
         async with aiohttp.ClientSession() as session:
-            headers = {
-                "Authorization": f"Bearer {self.api_key}",
-                "HTTP-Referer": config.APP_URL,
-                "X-Title": "AI Debate Platform",
-                "Content-Type": "application/json",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            }
+            if is_local:
+                # The OpenRouter key must never be sent to the local server
+                api_url = f"{self.ollama_url}/v1"
+                timeout_seconds = config.OLLAMA_TIMEOUT_SECONDS
+                headers = {"Content-Type": "application/json"}
+            else:
+                api_url = self.base_url
+                timeout_seconds = 60
+                headers = {
+                    "Authorization": f"Bearer {self.api_key}",
+                    "HTTP-Referer": config.APP_URL,
+                    "X-Title": "AI Debate Platform",
+                    "Content-Type": "application/json",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                }
 
             # Calculate max_tokens based on number of outcomes
             # Formula: base (argument + JSON overhead) + (outcomes * tokens per outcome)
@@ -309,6 +382,18 @@ Example of correct format (using actual outcome names):
                 "max_tokens": max_tokens
             }
 
+            if is_local:
+                payload["model"] = model_id[len(OLLAMA_PREFIX):]
+                # Small local models often break JSON, so constrain the output to the schema
+                payload["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "debate_response",
+                        "strict": True,
+                        "schema": build_debate_schema(outcome_names)
+                    }
+                }
+
             # Retry logic for rate limit errors
             max_retries = 5
             retry_delay = 2  # Start with 2 seconds
@@ -318,10 +403,10 @@ Example of correct format (using actual outcome names):
             for attempt in range(max_retries):
                 try:
                     async with session.post(
-                        f"{self.base_url}/chat/completions",
+                        f"{api_url}/chat/completions",
                         headers=headers,
                         json=payload,
-                        timeout=aiohttp.ClientTimeout(total=60)
+                        timeout=aiohttp.ClientTimeout(total=timeout_seconds)
                     ) as response:
                         # Check for rate limit (429) specifically
                         if response.status == 429:
